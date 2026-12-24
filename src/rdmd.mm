@@ -44,11 +44,15 @@
 //     manage a persistent Win32 console; there is no equivalent on macOS and the
 //     host exposes no plugin console surface. Each compile here is a one-shot
 //     NSTask whose output goes to a tab.
-//   * "Force D language style" — the original sent NPPM_SETCURRENTLANGTYPE(L_D);
-//     that message is **not implemented** by the macOS host (no-op), so the new
-//     output / hello tabs are not auto-restyled. Documented; host not modified.
+//   * "Force D language style" — the original sent NPPM_SETCURRENTLANGTYPE(L_D).
+//     Hosts >= 1.1.5 implement it; on 1.1.4 and older the call falls through to
+//     the default handler and returns 0 (harmless no-op), so it is SELF-GATING:
+//     we send it after creating hello tabs and it simply lights up once the
+//     host supports it. No version probe needed, no host change.
 //   * Keyboard shortcuts (ALT+R Auto run, ALT+D dub, ALT+L ldc2, ALT+C find-dub,
-//     etc.): the macOS host ignores plugin FuncItem._pShKey, so none are bound.
+//     etc.): hosts >= 1.1.4 honour FuncItem._pShKey for Cmd/Ctrl chords, but the
+//     original's Alt-chords collide with macOS text-entry (Option types glyphs),
+//     so none are bound by default; users can bind them in the Shortcut Mapper.
 //
 // HARD CONSTRAINT honoured: no host changes; the host headers are read-only.
 
@@ -231,20 +235,40 @@ NSString *resolveTool(NSString *tool) {
 }
 
 // Open a fresh editor tab and drop `text` into it. IDM_FILE_NEW is dispatched
-// async by the host, so we defer SCI_SETTEXT to the next main-queue turn, by
-// which point the new buffer is the current Scintilla. (Same idiom as rustnpp.)
-void showOutputInNewTab(const std::string &text) {
-    NSString *ns = [NSString stringWithUTF8String:text.c_str()];
-    if (!ns) ns = @"";  // guard non-UTF-8 compiler bytes
-    nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, (intptr_t)IDM_FILE_NEW);
+// async by the host, so after requesting the new tab we poll (bounded) until
+// the current buffer id CHANGES before writing — filling "whatever is current"
+// one turn later could SCI_SETTEXT over the user's document. `lang` >= 0 also
+// sets the new tab's language via NPPM_SETCURRENTLANGTYPE (self-gating: no-op
+// returning 0 on hosts < 1.1.5).
+void fillNewTab(NSString *ns, intptr_t prevBuf, int lang, int attempt) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        std::string body([ns UTF8String] ? [ns UTF8String] : "");
+        intptr_t cur = nppData._sendMessage(nppData._nppHandle,
+                                            NPPM_GETCURRENTBUFFERID, 0, 0);
+        if (cur == prevBuf || cur == 0) {
+            if (attempt < 20) fillNewTab(ns, prevBuf, lang, attempt + 1);
+            return;   // give up silently rather than stomp the user's tab
+        }
         NppHandle sci = currentScintilla();
         if (!sci) return;
-        nppData._sendMessage(sci, SCI_SETTEXT, 0, (intptr_t)body.c_str());
+        const char *body = ns.UTF8String ? ns.UTF8String : "";
+        nppData._sendMessage(sci, SCI_SETTEXT, 0, (intptr_t)body);
         nppData._sendMessage(sci, SCI_GOTOPOS, 0, 0);
+        if (lang >= 0)
+            nppData._sendMessage(nppData._nppHandle, NPPM_SETCURRENTLANGTYPE,
+                                 0, (intptr_t)lang);
     });
 }
+
+void showTextInNewTab(const std::string &text, int lang) {
+    NSString *ns = [NSString stringWithUTF8String:text.c_str()];
+    if (!ns) ns = @"";  // guard non-UTF-8 compiler bytes
+    intptr_t prevBuf = nppData._sendMessage(nppData._nppHandle,
+                                            NPPM_GETCURRENTBUFFERID, 0, 0);
+    nppData._sendMessage(nppData._nppHandle, NPPM_MENUCOMMAND, 0, (intptr_t)IDM_FILE_NEW);
+    fillNewTab(ns, prevBuf, lang, 0);
+}
+
+void showOutputInNewTab(const std::string &text) { showTextInNewTab(text, -1); }
 
 // Run `toolPath args…` (args may be empty) with working dir `cwd`, capture
 // stdout+stderr, surface in a new tab. Async; the UI never blocks. A leading
@@ -268,9 +292,19 @@ void runTool(NSString *toolPath, NSArray<NSString *> *args, NSString *cwd) {
         if (cwd.length) { banner += "   (cwd: "; banner += [cwd UTF8String]; banner += ")"; }
         banner += "\n\n";
 
+        // Drain the pipes on background readers. Reading only AFTER exit
+        // deadlocks: a process that writes more than the ~64 KB pipe buffer
+        // (routine for dub/compiler diagnostics) blocks and never terminates.
+        NSFileHandle *outFh = outPipe.fileHandleForReading;
+        NSFileHandle *errFh = errPipe.fileHandleForReading;
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_group_enter(grp);
+        dispatch_group_enter(grp);
+        __block NSData *outData = nil;
+        __block NSData *errData = nil;
+
         task.terminationHandler = ^(NSTask *t) {
-            NSData *outData = [outPipe.fileHandleForReading readDataToEndOfFile];
-            NSData *errData = [errPipe.fileHandleForReading readDataToEndOfFile];
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
             std::string combined = banner;
             if (outData.length) combined.append((const char *)outData.bytes, outData.length);
             if (errData.length) combined.append((const char *)errData.bytes, errData.length);
@@ -283,9 +317,20 @@ void runTool(NSString *toolPath, NSArray<NSString *> *args, NSString *cwd) {
 
         NSError *err = nil;
         if (![task launchAndReturnError:&err]) {
+            dispatch_group_leave(grp);
+            dispatch_group_leave(grp);
             showAlert(@"Failed to launch D toolchain",
                       err ? err.localizedDescription : @"NSTask launch failed.");
+            return;
         }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            outData = [outFh readDataToEndOfFile];
+            dispatch_group_leave(grp);
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            errData = [errFh readDataToEndOfFile];
+            dispatch_group_leave(grp);
+        });
     }
 }
 
@@ -612,7 +657,16 @@ void createHelloForExt(NSString *ext) {
         if (content) body = std::string([content UTF8String] ? [content UTF8String] : "");
         else         body = std::string(defaultHello(ext));
     }
-    showOutputInNewTab(body);
+    // Language for the new tab (upstream's "Force D language style", extended
+    // to the other starters). Self-gating: no-op on hosts < 1.1.5.
+    int lang = -1;
+    if      ([ext isEqualToString:@"d"])   lang = L_D;
+    else if ([ext isEqualToString:@"go"])  lang = L_GOLANG;
+    else if ([ext isEqualToString:@"php"]) lang = L_PHP;
+    else if ([ext isEqualToString:@"py"])  lang = L_PYTHON;
+    else if ([ext isEqualToString:@"rb"])  lang = L_RUBY;
+    else if ([ext isEqualToString:@"rs"])  lang = L_RUST;
+    showTextInNewTab(body, lang);
 }
 
 void createHelloFromCurrentLang() {
@@ -880,7 +934,7 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
         strncpy(gFuncItems[i]._itemName, gMenu[i].name.c_str(), NPP_MENU_ITEM_SIZE - 1);
         gFuncItems[i]._pFunc      = gMenu[i].fn;   // nullptr => separator
         gFuncItems[i]._init2Check = gMenu[i].init2Check;
-        gFuncItems[i]._pShKey     = nullptr;        // host ignores plugin shortcuts
+        gFuncItems[i]._pShKey     = nullptr;        // no defaults; bindable in Shortcut Mapper
     }
 }
 
